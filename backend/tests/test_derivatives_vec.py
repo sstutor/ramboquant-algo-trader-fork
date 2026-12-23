@@ -280,7 +280,14 @@ def test_multileg_payoff_curve_iron_condor_shape():
     same length, with finite values. Catches shape / NaN regressions."""
     legs = _six_leg_iron_condor()
     out = multileg_payoff_curve(legs, S=24500.0, span_pct=0.10, points=51)
-    assert len(out) == 51
+    # 51 evenly spaced points plus every strike / breakeven inside the
+    # window (the kinks are grid points so the curve hits them exactly).
+    assert len(out) >= 51
+    spots = [p["spot"] for p in out]
+    assert spots == sorted(spots) and len(set(spots)) == len(spots)
+    for leg in legs:
+        if leg.get("kind", "opt") == "opt" and 22050 < leg["strike"] < 26950:
+            assert float(leg["strike"]) in spots
     for p in out:
         assert math.isfinite(p["spot"])
         assert math.isfinite(p["today_value"])

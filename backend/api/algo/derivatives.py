@@ -77,7 +77,15 @@ from backend.api.algo.derivatives_symbols import (  # noqa: F401
     underlying_ltp_key,
 )
 from backend.api.algo.derivatives_payoff import (  # noqa: F401
+    _BE_XTOL_REL,
+    _BE_ZERO_EPS,
     _accumulate_leg_slice,
+    _legs_total_cost,
+    _refine_root,
+    _scan_roots,
+    _tail_root,
+    _leg_expiry_array,
+    _leg_expiry_is_intrinsic,
     _leg_today_expiry_arrays,
     _slice_fractions,
     _slice_label,
@@ -85,8 +93,12 @@ from backend.api.algo.derivatives_payoff import (  # noqa: F401
     intermediate_curves,
     multileg_extremes,
     multileg_intermediate_curves,
+    multileg_breakevens,
+    multileg_expiry_pnl,
     multileg_pop,
     payoff_curve,
+    payoff_kink_spots,
+    payoff_spot_grid,
     risk_reward_ratio,
 )
 from backend.api.algo.derivatives_lookups import (  # noqa: F401
@@ -890,7 +902,8 @@ def multileg_payoff_curve(legs: list[dict], *, S: float,
                           r: float = DEFAULT_RISK_FREE,
                           span_pct: float = 0.10,
                           points: int = 51,
-                          eval_T: Optional[float] = None) -> list[dict]:
+                          eval_T: Optional[float] = None,
+                          S_grid: "Optional[np.ndarray]" = None) -> list[dict]:
     """
     Aggregate `(spot, today_value, expiry_value)` curve summed across all
     legs. `today_value` uses each leg's own (T_years, sigma); `expiry_value`
@@ -902,17 +915,22 @@ def multileg_payoff_curve(legs: list[dict], *, S: float,
     Black-Scholes rather than intrinsic, which is the correct P&L at the
     near-leg's expiry date for a calendar spread.
 
+    The spot axis is `payoff_spot_grid()` (the even window plus strikes and
+    breakevens) unless the caller passes its own `S_grid`.
+
     Both curves are net of cumulative entry cost, so they read as total
     position P&L.
     """
     if S <= 0 or not legs or points < 2:
         return []
-    S_grid = np.linspace(S * (1.0 - span_pct), S * (1.0 + span_pct), points)
-    total_cost = sum(float(l.get("entry_price") or 0) * int(l.get("qty") or 0)
-                     for l in legs)
+    if S_grid is None:
+        S_grid = payoff_spot_grid(legs, S=S, span_pct=span_pct, points=points,
+                                  r=r, eval_T=eval_T)
+    n = len(S_grid)
+    total_cost = _legs_total_cost(legs)
 
-    today_arr  = np.zeros(points, dtype=np.float64)
-    expiry_arr = np.zeros(points, dtype=np.float64)
+    today_arr  = np.zeros(n, dtype=np.float64)
+    expiry_arr = np.zeros(n, dtype=np.float64)
     for l in legs:
         leg_today, leg_expiry = _leg_today_expiry_arrays(l, S_grid, r, eval_T)
         today_arr  += leg_today
@@ -923,7 +941,7 @@ def multileg_payoff_curve(legs: list[dict], *, S: float,
         {"spot":         round(float(S_grid[i]),     4),
          "today_value":  round(float(today_arr[i]),  2),
          "expiry_value": round(float(expiry_arr[i]), 2)}
-        for i in range(points)
+        for i in range(n)
     ]
 
 

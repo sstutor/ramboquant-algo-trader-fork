@@ -190,10 +190,11 @@ def test_t0_does_not_disturb_an_unrelated_preexisting_entry():
 # ── Regression: T>0 cache-hit behavior stays exactly as before ────────────
 
 
-def test_t_positive_cache_hit_still_remaps_expiry_values():
-    """For a leg still away from expiry (eval_T > 0), a cache hit must still
-    reuse the stale, ratio-remapped expiry_value — unchanged pre-existing
-    behavior (and not a regression introduced by the T=0 bypass branch)."""
+def test_t_positive_cache_entry_never_serves_a_stale_expiry_curve():
+    """For a leg still away from expiry (eval_T > 0), a cache entry written
+    at S1 must not leak S1's expiry curve into an S2 response. Since 2026-12
+    the curve and extremes are always fresh; the cache only supplies time
+    slices built on the identical spot axis."""
     _clear_leg_curve_cache()
     T = 14 / 365.0
     legs = [
@@ -205,40 +206,28 @@ def test_t_positive_cache_hit_still_remaps_expiry_values():
     span, pts, n_slices, span_sigmas = 0.10, 51, 0, 3.0
     S1, S2 = 24500.0, 24750.0
 
-    from backend.api.algo.derivatives import (
-        multileg_extremes,
-        multileg_intermediate_curves,
-        risk_reward_ratio,
-    )
-
-    curve_s1 = multileg_payoff_curve(legs, S=S1, span_pct=span, points=pts)
-    slices_s1 = multileg_intermediate_curves(
-        legs, S=S1, span_pct=span, points=pts, time_slices=n_slices,
-    )
-    max_p_s1, max_l_s1 = multileg_extremes(curve_s1)
-    rr_s1 = risk_reward_ratio(max_p_s1, max_l_s1)
-    key = _leg_curve_cache_key(legs, span, span_sigmas, pts, n_slices)
-    _leg_curve_cache_put(key, {
-        "expiry_values_norm": [pt["expiry_value"] for pt in curve_s1],
-        "x_ratios":           [round(pt["spot"] / S1, 10) for pt in curve_s1],
-        "slices_norm":        slices_s1,
-        "max_profit":         max_p_s1,
-        "max_loss":           max_l_s1,
-        "rr_ratio":           rr_s1,
-    })
-
-    # eval_T here is T itself (both legs share the same expiry, > 0).
-    curve, slices, max_p, max_l, agg_rr = _strategy_compute_curves(
+    # Prime the cache at S1 through the real path.
+    _strategy_compute_curves(legs, S1, span, pts, n_slices, T, span_sigmas)
+    curve, _slices, max_p, max_l, _rr = _strategy_compute_curves(
         legs, S2, span, pts, n_slices, T, span_sigmas,
     )
-
-    # The cache HIT must win: returned expiry_value equals the S1-era
-    # cached values, not a fresh S2 compute.
-    assert [p["expiry_value"] for p in curve] == stale_values_of(curve_s1)
-    assert max_p == max_p_s1
-    assert max_l == max_l_s1
-    assert agg_rr == rr_s1
+    fresh = multileg_payoff_curve(legs, S=S2, span_pct=span, points=pts, eval_T=T)
+    assert [p["spot"] for p in curve] == [p["spot"] for p in fresh]
+    assert [p["expiry_value"] for p in curve] == [p["expiry_value"] for p in fresh]
+    assert max_p == max(p["expiry_value"] for p in fresh)
+    assert max_l == min(p["expiry_value"] for p in fresh)
 
 
-def stale_values_of(curve_s1: list[dict]) -> list[float]:
-    return [pt["expiry_value"] for pt in curve_s1]
+def test_t_positive_same_spot_reuses_cached_slices():
+    """Same legs and same spot → identical axis → the cached slices are
+    reused (no recompute)."""
+    from unittest.mock import patch
+    _clear_leg_curve_cache()
+    T = 14 / 365.0
+    legs = _single_ce_leg(T)
+    args = (legs, 24500.0, 0.10, 51, 2, T, 3.0)
+    _, slices1, *_ = _strategy_compute_curves(*args)
+    with patch.object(_options_mod, "multileg_intermediate_curves",
+                      side_effect=AssertionError("should hit cache")):
+        _, slices2, *_ = _strategy_compute_curves(*args)
+    assert slices2 == slices1

@@ -30,7 +30,7 @@ describe('riskFromMergedCurve', () => {
     expect(r.max_profit).toBe(10);
     expect(r.max_loss).toBe(-20);
     expect(r.ev).toBe(5);
-    expect(r.breakevens[0]).toBeCloseTo(96.6667, 3);
+    expect(r.breakevens[0]).toBeCloseTo(96.67, 6); // curveBreakevens rounds to 2 dp
     expect(r.breakevens[1]).toBeCloseTo(105, 6);
   });
   it('skips flat zero segments (av === bv)', () => {

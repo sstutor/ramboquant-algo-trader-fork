@@ -6,6 +6,8 @@ the facade re-exports every name below.
 
 from __future__ import annotations
 
+from typing import Optional
+
 import numpy as np
 from backend.api.algo.derivatives_math import DEFAULT_IV, DEFAULT_RISK_FREE, _black_76_vec, _black_scholes_vec, prob_above
 
@@ -49,6 +51,42 @@ def payoff_curve(*, S: float, K: float, T_years: float, r: float,
         for i in range(points)
     ]
 
+def _leg_expiry_is_intrinsic(leg: dict, eval_T: "float | None") -> bool:
+    """True when an option leg's expiry value is plain intrinsic (it expires
+    at or before the evaluation horizon), False when it is re-priced with
+    its remaining time (the far leg of a calendar/diagonal)."""
+    T_yrs = float(leg.get("T_years") or 0)
+    return not (eval_T is not None and T_yrs > eval_T)
+
+
+def _leg_expiry_array(
+    leg: dict,
+    S_grid: "np.ndarray",
+    r: float,
+    eval_T: "float | None",
+) -> "np.ndarray":
+    """Expiry-horizon value of one leg on *S_grid*, multiplied by *qty*
+    (entry cost NOT subtracted). See `_leg_today_expiry_arrays()`."""
+    kind  = leg.get("kind") or "opt"
+    qty   = int(leg["qty"])
+    scale = float(leg.get("scale_ratio") or 1.0)
+    s_leg = S_grid * scale
+    if kind == "fut":
+        return s_leg * qty
+    K   = float(leg["strike"])
+    opt = leg["opt_type"]
+    if not _leg_expiry_is_intrinsic(leg, eval_T):
+        T_remaining = float(leg.get("T_years") or 0) - eval_T
+        sig    = float(leg.get("sigma") or DEFAULT_IV)
+        vec_fn = _black_76_vec if leg.get("is_mcx") else _black_scholes_vec
+        return vec_fn(s_leg, K, T_remaining, r, sig, opt) * qty
+    if opt == "CE":
+        intrinsic = np.maximum(0.0, s_leg - K)
+    else:
+        intrinsic = np.maximum(0.0, K - s_leg)
+    return intrinsic * qty
+
+
 def _leg_today_expiry_arrays(
     leg: dict,
     S_grid: "np.ndarray",
@@ -72,11 +110,10 @@ def _leg_today_expiry_arrays(
     qty   = int(leg["qty"])
     scale = float(leg.get("scale_ratio") or 1.0)
     s_leg = S_grid * scale
+    expiry_arr = _leg_expiry_array(leg, S_grid, r, eval_T)
 
     if kind == "fut":
-        today_arr  = s_leg * qty
-        expiry_arr = s_leg * qty
-        return today_arr, expiry_arr
+        return s_leg * qty, expiry_arr
 
     K       = float(leg["strike"])
     opt     = leg["opt_type"]
@@ -85,17 +122,6 @@ def _leg_today_expiry_arrays(
     vec_fn  = _black_76_vec if leg.get("is_mcx") else _black_scholes_vec
 
     today_arr = vec_fn(s_leg, K, T_yrs, r, sig, opt) * qty
-
-    if eval_T is not None and T_yrs > eval_T:
-        T_remaining = T_yrs - eval_T
-        expiry_arr = vec_fn(s_leg, K, T_remaining, r, sig, opt) * qty
-    else:
-        if opt == "CE":
-            intrinsic = np.maximum(0.0, s_leg - K)
-        else:
-            intrinsic = np.maximum(0.0, K - s_leg)
-        expiry_arr = intrinsic * qty
-
     return today_arr, expiry_arr
 
 def _slice_fractions(time_slices: int) -> list[float]:
@@ -175,11 +201,216 @@ def _accumulate_leg_slice(legs: list[dict], S_grid, elapsed: float, r: float) ->
         slice_arr += vec_fn(s_leg, K, T_yrs, r, sig, opt) * qty
     return slice_arr
 
+# Root-finder tolerance on spot, relative to the reference spot.
+_BE_XTOL_REL = 1e-10
+# P&L (₹) at or below which a sampled point counts as exactly zero.
+_BE_ZERO_EPS = 1e-6
+
+
+def _legs_total_cost(legs: list[dict]) -> float:
+    return sum(float(l.get("entry_price") or 0) * int(l.get("qty") or 0)
+               for l in legs)
+
+
+def multileg_expiry_pnl(legs: list[dict], S_values, *,
+                        r: float = DEFAULT_RISK_FREE,
+                        eval_T: Optional[float] = None) -> "np.ndarray":
+    """Expiry-horizon P&L (net of entry cost) of the whole basket at each
+    chart spot in *S_values*. This is the exact function the expiry curve
+    samples, and the one `multileg_breakevens()` finds the zeros of."""
+    S_arr = np.atleast_1d(np.asarray(S_values, dtype=np.float64))
+    out = np.zeros(S_arr.shape, dtype=np.float64)
+    for l in legs:
+        out += _leg_expiry_array(l, S_arr, r, eval_T)
+    return out - _legs_total_cost(legs)
+
+
+def payoff_kink_spots(legs: list[dict], *,
+                      eval_T: Optional[float] = None) -> list[float]:
+    """Chart-spot positions of every expiry-curve kink: each option leg's
+    strike, mapped back to the chart's reference spot through the leg's
+    `scale_ratio` (MCX cross-month legs). Legs re-priced with remaining time
+    (calendar far legs) have no kink and are skipped."""
+    out: set[float] = set()
+    for l in legs:
+        if (l.get("kind") or "opt") == "fut":
+            continue
+        if not _leg_expiry_is_intrinsic(l, eval_T):
+            continue
+        K = float(l.get("strike") or 0)
+        scale = float(l.get("scale_ratio") or 1.0)
+        if K > 0 and scale > 0:
+            out.add(K / scale)
+    return sorted(out)
+
+
+def _refine_root(f, a: float, b: float, fa: float, fb: float,
+                 xtol: float, max_iter: int = 200) -> float:
+    """Illinois (modified regula falsi) root of *f* on the bracket [a, b]
+    where fa, fb have opposite signs. On a linear segment — every segment
+    of a single-expiry basket's expiry payoff once the strikes are knots —
+    the first step lands on the exact root. Otherwise converges
+    superlinearly and never leaves the bracket."""
+    side = 0
+    c = a
+    for _ in range(max_iter):
+        c = (a * fb - b * fa) / (fb - fa)
+        fc = float(f(c))
+        if abs(fc) <= _BE_ZERO_EPS or abs(b - a) <= xtol:
+            return c
+        if (fc < 0) == (fb < 0):
+            b, fb = c, fc
+            if side == -1:
+                fa *= 0.5
+            side = -1
+        else:
+            a, fa = c, fc
+            if side == 1:
+                fb *= 0.5
+            side = 1
+    return c
+
+
+def _tail_root(f, edge: float, f_edge: float, step: float,
+               xtol: float, floor: float) -> "float | None":
+    """Breakeven beyond the outermost sampled spot *edge*, found from the
+    payoff's net slope there. Past the outermost strike a single-expiry
+    payoff is a straight line, so the slope gives the root exactly; for a
+    calendar basket the estimate is bracketed and refined on the true
+    function. *step* is signed (+ for the right tail, − for the left)."""
+    f_step = float(f(edge + step))
+    slope = (f_step - f_edge) / step
+    if slope == 0 or abs(f_edge) <= _BE_ZERO_EPS:
+        return None
+    cand = edge - f_edge / slope
+    if (cand - edge) * step <= 0:
+        return None          # slope points the payoff away from zero
+    far = edge + 2.0 * (cand - edge)
+    if far <= floor:
+        far = floor
+    f_far = float(f(far))
+    if (f_far < 0) == (f_edge < 0) and abs(f_far) > _BE_ZERO_EPS:
+        return None
+    if abs(f_far) <= _BE_ZERO_EPS:
+        return far
+    lo, hi, flo, fhi = (edge, far, f_edge, f_far) if far > edge else (far, edge, f_far, f_edge)
+    return _refine_root(f, lo, hi, flo, fhi, xtol)
+
+
+def _scan_roots(f, xs: "np.ndarray", ys: "np.ndarray", xtol: float) -> list[float]:
+    """Every zero of *f* inside the sampled range: sign changes between
+    neighbouring samples are refined with `_refine_root()`; samples that
+    are exactly zero count when they border a non-zero sample (so a flat
+    zero stretch reports its two ends, not every point)."""
+    roots: list[float] = []
+    zero = np.abs(ys) <= _BE_ZERO_EPS
+    n = len(xs)
+    for i in range(n):
+        if zero[i]:
+            prev_nz = i > 0 and not zero[i - 1]
+            next_nz = i < n - 1 and not zero[i + 1]
+            if prev_nz or next_nz or n == 1:
+                roots.append(float(xs[i]))
+            continue
+        if i < n - 1 and not zero[i + 1] and (ys[i] < 0) != (ys[i + 1] < 0):
+            roots.append(_refine_root(f, float(xs[i]), float(xs[i + 1]),
+                                      float(ys[i]), float(ys[i + 1]), xtol))
+    return roots
+
+
+def multileg_breakevens(legs: list[dict], *, S: float,
+                        span_pct: float = 0.10,
+                        points: int = 51,
+                        r: float = DEFAULT_RISK_FREE,
+                        eval_T: Optional[float] = None) -> list[float]:
+    """Exact expiry breakevens of a basket, computed from the legs rather
+    than read off the sampled chart curve.
+
+    1. Sample the true expiry P&L on the chart window, every strike (the
+       payoff's kinks, wherever they sit) and a wider sweep covering them.
+    2. Refine each sign change with a root-finder on the real function.
+       A single-expiry payoff is piecewise linear with kinks only at the
+       strikes, so this is exact (one long call: strike + premium); for a
+       calendar/diagonal it is the true, IV-dependent zero.
+    3. Beyond the outermost sample, solve the tails from the payoff's net
+       slope, so a breakeven outside the ±3σ chart window is not lost.
+
+    Unlike `find_breakevens()` on the 51-point curve, the result does not
+    move as live spot re-centres the grid; it only moves when a leg's
+    inputs (or, for calendars, IV/time) change. Rounded to 2 dp.
+    """
+    if S <= 0 or not legs:
+        return []
+    xtol = max(abs(S) * _BE_XTOL_REL, 1e-9)
+
+    def f(x: float) -> float:
+        return float(multileg_expiry_pnl(legs, [x], r=r, eval_T=eval_T)[0])
+
+    lo_w = S * (1.0 - span_pct)
+    hi_w = S * (1.0 + span_pct)
+    kinks = payoff_kink_spots(legs, eval_T=eval_T)
+    x_min = min([lo_w] + kinks)
+    x_max = max([hi_w] + kinks)
+    sweep = np.concatenate([
+        np.linspace(lo_w, hi_w, max(points, 2)),
+        np.linspace(x_min, x_max, 101),
+        np.asarray(kinks, dtype=np.float64),
+    ])
+    xs = np.unique(sweep[sweep > 0])
+    ys = multileg_expiry_pnl(legs, xs, r=r, eval_T=eval_T)
+
+    roots = _scan_roots(f, xs, ys, xtol)
+    step = max(abs(S) * 0.01, 1e-6)
+    right = _tail_root(f, float(xs[-1]), float(ys[-1]), step, xtol, floor=0.0)
+    if right is not None:
+        roots.append(right)
+    floor = max(float(xs[0]) * 1e-6, 1e-9)
+    left_step = -min(step, float(xs[0]) * 0.5)
+    left = _tail_root(f, float(xs[0]), float(ys[0]), left_step, xtol, floor=floor)
+    if left is not None and left > 0:
+        roots.append(left)
+    return sorted(set(round(x, 2) for x in roots if x > 0))
+
+
+def payoff_spot_grid(legs: list[dict], *, S: float,
+                     span_pct: float = 0.10,
+                     points: int = 51,
+                     r: float = DEFAULT_RISK_FREE,
+                     eval_T: Optional[float] = None,
+                     breakevens: "Optional[list[float]]" = None) -> "np.ndarray":
+    """The chart's spot axis: `points` evenly spaced spots across
+    S·(1 ± span_pct) (the IV-derived window, unchanged), plus every strike
+    and every breakeven that falls inside the window. With the kinks on the
+    grid the drawn curve passes exactly through them, and linear
+    interpolation between grid points (frontend breakevens, the Exp P&L
+    dart) is exact for a single-expiry basket.
+
+    Shared by the expiry/today curve, the time slices and the as-of-days
+    reprice, so every array stays index-aligned with `payoff[*].spot`."""
+    lo_w = S * (1.0 - span_pct)
+    hi_w = S * (1.0 + span_pct)
+    base = np.linspace(lo_w, hi_w, points)
+    if breakevens is None:
+        breakevens = multileg_breakevens(legs, S=S, span_pct=span_pct,
+                                         points=points, r=r, eval_T=eval_T)
+    extra = [x for x in (payoff_kink_spots(legs, eval_T=eval_T) + list(breakevens))
+             if lo_w < x < hi_w]
+    if not extra:
+        return base
+    grid = np.concatenate([base, np.asarray(extra, dtype=np.float64)])
+    # Dedupe at the 4 dp the curve serialises spots with, so no two
+    # payoff points ever share a spot.
+    _, idx = np.unique(np.round(grid, 4), return_index=True)
+    return grid[idx]      # np.unique sorts, so this is ascending
+
+
 def multileg_intermediate_curves(legs: list[dict], *, S: float,
                                  r: float = DEFAULT_RISK_FREE,
                                  span_pct: float = 0.10,
                                  points: int = 51,
-                                 time_slices: int = 0) -> list[dict]:
+                                 time_slices: int = 0,
+                                 eval_T: Optional[float] = None,
+                                 S_grid: "Optional[np.ndarray]" = None) -> list[dict]:
     """
     Multi-leg companion to `multileg_payoff_curve`. Each option leg's
     own `T_years` is scaled by `(1 − elapsed)`; futures stay linear in
@@ -187,13 +418,19 @@ def multileg_intermediate_curves(legs: list[dict], *, S: float,
     DTE option leg as the reference clock so a calendar/diagonal would
     label correctly — but v1 strategy enforces same-expiry across legs
     so all option legs share T_years anyway.
+
+    `eval_T` only selects the spot axis (it decides which strikes are
+    expiry kinks); pass the same value the payoff curve used.
     """
     fractions = _slice_fractions(time_slices)
     if S <= 0 or not legs or points < 2 or not fractions:
         return []
-    S_grid = np.linspace(S * (1.0 - span_pct), S * (1.0 + span_pct), points)
-    total_cost = sum(float(l.get("entry_price") or 0) * int(l.get("qty") or 0)
-                     for l in legs)
+    if S_grid is None:
+        # Same axis as `multileg_payoff_curve()` so `values[i]` lines up
+        # with `payoff[i].spot`.
+        S_grid = payoff_spot_grid(legs, S=S, span_pct=span_pct, points=points,
+                                  r=r, eval_T=eval_T)
+    total_cost = _legs_total_cost(legs)
     base_T_years = max(
         (float(l.get("T_years") or 0) for l in legs
          if (l.get("kind") or "opt") == "opt"),

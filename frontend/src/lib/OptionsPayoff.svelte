@@ -285,29 +285,18 @@
     }));
   });
 
-  // Recompute breakevens from the SHIFTED expiry curve when there's
-  // an offset — caller's `breakevens` prop came from the unshifted
-  // backend curve, so its zero-crossings are off by `realizedPnl`
-  // worth of vertical space when we plot the shifted curve.
+  // Recompute breakevens only when the EXPIRY curve is shifted
+  // (`expiryPnlOffset`). `realizedPnl` moves the today curve alone, so it
+  // never changes where the expiry curve crosses zero — recomputing on it
+  // (it is non-zero almost always) used to swap the backend's exact
+  // breakevens for a grid interpolation that wobbled every tick.
+  // The backend's spot axis contains every strike and breakeven, so for a
+  // single-expiry basket `curveBreakevens()` on the shifted curve is exact.
   const adjustedBreakevens = $derived.by(() => {
-    const todayOff  = realizedPnl || 0;
     const expiryOff = expiryPnlOffset || 0;
-    if (!todayOff && !expiryOff) return null;
-    if (!adjustedPayoff || adjustedPayoff.length < 2) return null;
-    /** @type {number[]} */
-    const bes = [];
-    for (let i = 1; i < adjustedPayoff.length; i++) {
-      const a = adjustedPayoff[i - 1];
-      const b = adjustedPayoff[i];
-      if ((a.expiry_value <= 0 && b.expiry_value >= 0)
-       || (a.expiry_value >= 0 && b.expiry_value <= 0)) {
-        const dy = b.expiry_value - a.expiry_value;
-        if (dy === 0) continue;
-        const t = -a.expiry_value / dy;
-        bes.push(a.spot + t * (b.spot - a.spot));
-      }
-    }
-    return bes;
+    if (!expiryOff) return null;
+    if (!payoff || payoff.length < 2) return null;
+    return curveBreakevens(payoff, { offset: expiryOff });
   });
 
   // Linearly interpolated curve value at the EXACT current spot (C4 fix)
@@ -354,9 +343,9 @@
   // strike / strikes props are kept on the API surface for back-
   // compat but no longer rendered (operator removed strike verticals
   // from the chart — see "spot/strike removal" below).
-  // When the curve is shifted by realizedPnl, the backend-supplied
-  // breakevens are stale (their zero-crossings were on the unshifted
-  // curve). Use the locally-recomputed list instead.
+  // When the expiry curve is shifted by expiryPnlOffset, the backend-
+  // supplied breakevens are stale (their zero-crossings were on the
+  // unshifted curve). Use the locally-recomputed list instead.
   const breakevenList = $derived(adjustedBreakevens
     ? adjustedBreakevens.filter(b => b != null)
     : (breakevens
@@ -758,6 +747,7 @@
   import { moneyFmt } from '$lib/data/moneyFmt';
   import { recomputeDayChange } from '$lib/data/symbolStoreArbitration.js';
   import { interpAt } from '$lib/data/derivativesMath.js';
+  import { curveBreakevens } from '$lib/data/payoffBreakevens.js';
   import { todayIST } from '$lib/dateFormat.js';
   import LegLabel from '$lib/LegLabel.svelte';
   import InfoHint from '$lib/InfoHint.svelte';

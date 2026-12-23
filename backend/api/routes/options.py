@@ -45,7 +45,6 @@ from backend.api.algo.derivatives import (
     black_scholes,
     days_to_expiry,
     expected_value,
-    find_breakevens,
     futures_symbol_for_expiry,
     greeks,
     greeks_76,
@@ -58,7 +57,9 @@ from backend.api.algo.derivatives import (
     mcx_non_agri_close_time,
     multileg_extremes,
     multileg_greeks,
+    multileg_breakevens,
     multileg_payoff_curve,
+    payoff_spot_grid,
     multileg_intermediate_curves,
     intermediate_curves,
     multileg_pop,
@@ -1183,111 +1184,95 @@ def _strategy_compute_curves(
 ) -> tuple[list, list, float, float, Optional[float]]:
     """Compute payoff curve + slices + extremes + rr_ratio with cache short-circuit.
 
-    Returns (curve, slices, max_profit, max_loss, rr_ratio). The `curve` is
-    the fresh today_value curve; expiry_value is either freshly computed or
-    rewritten from cache in place (see leg-curve-cache Phase-4 comment block).
+    Returns (curve, slices, max_profit, max_loss, rr_ratio).
+
+    Spot axis: `payoff_spot_grid()` — the IV-derived even window plus every
+    strike and exact breakeven inside it, shared by the curve, the slices
+    and the as-of-days reprice so all three stay index-aligned.
+
+    The curve (`spot`, `today_value`, `expiry_value`) and the extremes are
+    ALWAYS computed fresh at the current spot. The leg-curve cache only
+    holds the intermediate time slices, and a hit is used only when the
+    cached slices were built on this exact spot axis. (Before 2026-12 a hit
+    re-mapped a cached expiry curve onto the new spot by ratio, which slid
+    the expiry curve, and the breakevens read off it, along with every
+    spot tick.)
 
     `as_of_days` (what-if DTE slider): `None` — every caller before this
     parameter existed, and every caller that doesn't pass it — is a
-    complete no-op; every line below behaves byte-identically. A non-null
-    value replaces `curve[i]["today_value"]` with a what-if reprice (see
-    `_strategy_apply_as_of_days_override()`) and ALWAYS bypasses the
-    leg-curve cache for this request (no get, no put) — mirroring the
-    `eval_T<=0` branch below. The cached quantities (`expiry_value`,
-    slices, extremes) don't depend on `today_value` or `as_of_days` at
-    all, so reading them would be harmless, but never writing under this
-    request's key keeps "a what-if drag never poisons the cache for the
-    default case" trivially true by construction rather than by argument.
+    complete no-op. A non-null value replaces `curve[i]["today_value"]`
+    with a what-if reprice (see `_strategy_apply_as_of_days_override()`)
+    and ALWAYS bypasses the leg-curve cache for this request (no get, no
+    put) — mirroring the `eval_T<=0` branch below — so a what-if drag never
+    poisons the cache for the default case.
     """
+    bes = multileg_breakevens(
+        resolved_legs, S=S, span_pct=span_pct_resolved, points=pts, eval_T=eval_T,
+    )
+    S_grid = payoff_spot_grid(
+        resolved_legs, S=S, span_pct=span_pct_resolved, points=pts,
+        eval_T=eval_T, breakevens=bes,
+    )
     curve = multileg_payoff_curve(
         resolved_legs, S=S,
         span_pct=span_pct_resolved,
         points=pts,
         eval_T=eval_T,
+        S_grid=S_grid,
     )
+    max_p, max_l = multileg_extremes(curve)
+    agg_rr = risk_reward_ratio(max_p, max_l)
+
+    def _fresh_slices() -> list:
+        return multileg_intermediate_curves(
+            resolved_legs, S=S,
+            span_pct=span_pct_resolved,
+            points=pts,
+            time_slices=n_slices,
+            eval_T=eval_T,
+            S_grid=S_grid,
+        )
 
     if as_of_days is not None:
         _strategy_apply_as_of_days_override(
             curve, resolved_legs, S, span_pct_resolved, pts,
-            as_of_days, current_dte_days,
+            as_of_days, current_dte_days, S_grid=S_grid,
         )
-        slices = multileg_intermediate_curves(
-            resolved_legs, S=S,
-            span_pct=span_pct_resolved,
-            points=pts,
-            time_slices=n_slices,
-        )
-        max_p, max_l = multileg_extremes(curve)
-        agg_rr = risk_reward_ratio(max_p, max_l)
         logger.debug(
             "[leg-curve-cache] bypass (as_of_days=%.4f) legs=%d pts=%d",
             as_of_days, len(resolved_legs), pts,
         )
-        return curve, slices, max_p, max_l, agg_rr
+        return curve, _fresh_slices(), max_p, max_l, agg_rr
 
     if eval_T <= 0:
-        # At or past the nearest leg's own expiry, expiry_value collapses
-        # to per-leg intrinsic (max(S-K,0) / max(K-S,0)), which is NOT
-        # ratio-invariant with absolute spot the way away-from-expiry
-        # extrinsic+intrinsic value is — the x_ratio remap below assumes
-        # ratio-invariance and would silently freeze the curve at whatever
-        # spot was current the first time this leg geometry crossed T=0.
-        # Every cache-key input (T_years, sigma, span) also freezes at
-        # T=0, so a cached entry here would never naturally expire via a
-        # geometry change — only its sliding TTL, which itself keeps
-        # getting pushed forward by this same request. Bypass the cache
-        # entirely (no get, no put) and always use the curve just computed
-        # fresh above, at the CURRENT spot. T=0 intrinsic is O(1) per
-        # point, so there is no meaningful perf cost to never caching it.
-        slices = multileg_intermediate_curves(
-            resolved_legs, S=S,
-            span_pct=span_pct_resolved,
-            points=pts,
-            time_slices=n_slices,
-        )
-        max_p, max_l = multileg_extremes(curve)
-        agg_rr = risk_reward_ratio(max_p, max_l)
+        # At or past the nearest leg's own expiry every cache-key input
+        # (T_years, sigma, span) freezes, so a cached entry would never
+        # expire through a geometry change. Bypass the cache entirely (no
+        # get, no put); T=0 intrinsic is O(1) per point.
         logger.debug(
             "[leg-curve-cache] bypass (eval_T<=0, at/past expiry) legs=%d pts=%d",
             len(resolved_legs), pts,
         )
-        return curve, slices, max_p, max_l, agg_rr
+        return curve, _fresh_slices(), max_p, max_l, agg_rr
 
     _lc_key = _leg_curve_cache_key(
         resolved_legs, span_pct_resolved,
         data_span_sigmas, pts, n_slices,
     )
     _lc_hit = _leg_curve_cache_get(_lc_key)
+    _x_ratios = [round(pt["spot"] / S, 10) for pt in curve] if S > 0 else []
 
-    if _lc_hit is not None:
-        _ev_norm: list[float] = _lc_hit["expiry_values_norm"]
-        _xr:      list[float] = _lc_hit["x_ratios"]
-        for _i, _pt in enumerate(curve):
-            if _i < len(_ev_norm):
-                _pt["expiry_value"] = _ev_norm[_i]
-                _pt["spot"]         = round(_xr[_i] * S, 4)
+    if _lc_hit is not None and _lc_hit.get("x_ratios") == _x_ratios:
         slices = _lc_hit["slices_norm"]
-        max_p = _lc_hit["max_profit"]
-        max_l = _lc_hit["max_loss"]
-        agg_rr = _lc_hit["rr_ratio"]
         logger.debug(
             "[leg-curve-cache] hit key=%s legs=%d pts=%d slices=%d",
             _lc_key[:8], len(resolved_legs), pts, n_slices,
         )
     else:
-        slices = multileg_intermediate_curves(
-            resolved_legs, S=S,
-            span_pct=span_pct_resolved,
-            points=pts,
-            time_slices=n_slices,
-        )
-        max_p, max_l = multileg_extremes(curve)
-        agg_rr = risk_reward_ratio(max_p, max_l)
-        _x_ratios_store  = [round(pt["spot"] / S, 10) for pt in curve] if S > 0 else []
-        _ev_norm_store   = [pt["expiry_value"] for pt in curve]
+        slices = _fresh_slices()
         _leg_curve_cache_put(_lc_key, {
-            "expiry_values_norm": _ev_norm_store,
-            "x_ratios":          _x_ratios_store,
+            "expiry_values_norm": [pt["expiry_value"] for pt in curve],
+            "x_ratios":          _x_ratios,
             "slices_norm":       slices,
             "max_profit":        max_p,
             "max_loss":          max_l,
@@ -1390,7 +1375,10 @@ def _strategy_aggregate(
         current_dte_days=eval_T * 365.0,
     )
     agg_greeks = multileg_greeks(resolved_legs, S=S)
-    bes        = find_breakevens(curve)
+    # Exact breakevens from the legs (same call `_strategy_compute_curves`
+    # used to put them on the curve's spot axis), not read off the grid.
+    bes        = multileg_breakevens(resolved_legs, S=S, span_pct=span_pct_resolved,
+                                     points=pts, eval_T=eval_T)
     pop        = multileg_pop(curve, S=S, T_years=T_yrs_shared, sigma=sigma_proxy,
                               drift=_pop_ev_drift)
     net_cost   = sum(l["entry_price"] * l["qty"] for l in resolved_legs)

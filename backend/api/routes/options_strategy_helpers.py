@@ -239,6 +239,7 @@ def _strategy_apply_as_of_days_override(
     pts: int,
     as_of_days: float,
     current_dte_days: float,
+    S_grid: "Optional[np.ndarray]" = None,
 ) -> None:
     """Overwrite `curve[i]["today_value"]` IN PLACE with a what-if reprice
     at `as_of_days` days remaining to the basket's own near-leg expiry.
@@ -249,16 +250,14 @@ def _strategy_apply_as_of_days_override(
     reprice path. `expiry_value`/`spot` are left completely untouched;
     only `today_value` is replaced.
 
-    `S_grid` is rebuilt with the EXACT same `np.linspace(...)` call
-    `multileg_payoff_curve()` uses (same `S`, `span_pct_resolved`, `pts`)
-    rather than reconstructed from `curve[i]["spot"]`, which is already
-    rounded to 4dp and would otherwise drift the reprice away from the
-    true grid.
+    `S_grid` is the exact (unrounded) spot axis the curve was built on —
+    `payoff_spot_grid()`, passed through by `_strategy_compute_curves()`.
+    When absent it is rebuilt from the curve's own (4 dp) spots, which
+    keeps the reprice index-aligned with the curve.
     """
     elapsed = _strategy_resolve_as_of_elapsed(as_of_days, current_dte_days)
-    S_grid = np.linspace(
-        S * (1.0 - span_pct_resolved), S * (1.0 + span_pct_resolved), pts,
-    )
+    if S_grid is None:
+        S_grid = np.array([pt["spot"] for pt in curve], dtype=np.float64)
     total_cost = sum(
         float(l.get("entry_price") or 0) * int(l.get("qty") or 0)
         for l in resolved_legs

@@ -204,35 +204,23 @@ def test_expiry_values_cached_and_reused_on_spot_change():
     )
 
 
-def test_x_ratio_rescaling_produces_correct_spots():
+def test_x_ratios_do_not_carry_over_to_a_new_spot():
     """
-    Normalized x_ratio * S_current must reproduce the linspace grid that
-    multileg_payoff_curve would produce at S_current — within float precision.
+    The spot axis now includes every strike and breakeven, so its spot
+    ratios depend on spot. Ratios cached at S1 must NOT match the axis at
+    S2 — which is why `_strategy_compute_curves` only reuses a cache entry
+    built on the exact same axis, and never re-maps an old curve onto a
+    new spot (that re-mapping slid the expiry curve and its breakevens
+    with every tick).
     """
     _clear_leg_curve_cache()
     legs = _iron_condor_legs()
-    S1   = 24500.0
-    span = 0.10
-    pts  = 51
-
+    S1, S2 = 24500.0, 25000.0
+    span, pts = 0.10, 51
     payload = _build_cold_payload(legs, S=S1, span_pct=span, points=pts)
-    lc_key  = _leg_curve_cache_key(legs, span, 3.0, pts, 0)
-    _leg_curve_cache_put(lc_key, payload)
-
-    # Rescale to S2.
-    S2 = 25000.0
-    hit = _leg_curve_cache_get(lc_key)
-    assert hit is not None
-
-    reconstructed_spots = [round(xr * S2, 4) for xr in hit["x_ratios"]]
-    fresh_curve = multileg_payoff_curve(legs, S=S2, span_pct=span, points=pts)
-    fresh_spots = [pt["spot"] for pt in fresh_curve]
-
-    max_spot_diff = max(abs(a - b) for a, b in zip(reconstructed_spots, fresh_spots))
-    assert max_spot_diff < 0.01, (
-        f"Reconstructed spot grid differs from fresh by {max_spot_diff:.4f}; "
-        "x_ratio normalization must be lossless to 4 decimal places."
-    )
+    fresh_ratios = [round(pt["spot"] / S2, 10)
+                    for pt in multileg_payoff_curve(legs, S=S2, span_pct=span, points=pts)]
+    assert payload["x_ratios"] != fresh_ratios
 
 
 # ── 2. Performance ─────────────────────────────────────────────────────

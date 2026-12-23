@@ -3,6 +3,7 @@
 // (strategy, _equityLinearLegs, _throttledTick, ...) stay in the page component.
 
 import { expiryPnl } from '$lib/data/expiryPnl';
+import { curveBreakevens } from '$lib/data/payoffBreakevens.js';
 
 /** Backend payoff with the equity-holding contribution layered on
  *  per-spot. Operator: "include underlying from holdings in legs.
@@ -57,18 +58,10 @@ export function riskFromMergedCurve(baseRisk, curve) {
     if (v > maxP) maxP = v;
     if (v < maxL) maxL = v;
   }
-  // Breakevens: linear-interpolate every zero-crossing along the
-  // expiry curve. Stable for monotonic and piecewise-linear segments.
-  const breakevens = [];
-  for (let i = 1; i < curve.length; i++) {
-    const a = curve[i - 1], b = curve[i];
-    const av = a.expiry_value, bv = b.expiry_value;
-    if ((av <= 0 && bv >= 0) || (av >= 0 && bv <= 0)) {
-      if (av === bv) continue;
-      const t = -av / (bv - av);
-      breakevens.push(a.spot + t * (b.spot - a.spot));
-    }
-  }
+  // Breakevens of the merged (stock + option) expiry curve. Equity legs
+  // are straight lines and the backend's spot axis already contains
+  // every option strike, so the shared helper's interpolation is exact.
+  const breakevens = curveBreakevens(curve);
   return { ...baseRisk, max_profit: maxP, max_loss: maxL, breakevens };
 }
 

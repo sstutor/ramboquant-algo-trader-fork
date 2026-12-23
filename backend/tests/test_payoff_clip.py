@@ -204,11 +204,13 @@ class TestFuturesLegLinear:
         legs = [{"symbol": "CRUDEOIL26DECFUT", "qty": 2, "avg_cost": 6500.0,
                   "exchange": "MCX", "ltp": 6600.0}]
         result = pc.render_frame_curve(legs)
-        ys = [p["expiry_value"] for p in result["curve"]]
-        # second differences of a straight line are ~0
-        diffs = [ys[i + 1] - ys[i] for i in range(len(ys) - 1)]
-        second_diffs = [diffs[i + 1] - diffs[i] for i in range(len(diffs) - 1)]
-        assert all(abs(d) < 1e-6 for d in second_diffs)
+        pts = result["curve"]
+        # A straight line has the same slope on every segment. The spot
+        # grid is no longer evenly spaced (the breakeven is a grid point),
+        # so compare slopes rather than raw second differences.
+        slopes = [(pts[i + 1]["expiry_value"] - pts[i]["expiry_value"])
+                  / (pts[i + 1]["spot"] - pts[i]["spot"]) for i in range(len(pts) - 1)]
+        assert all(sl == pytest.approx(slopes[0], abs=1e-2) for sl in slopes)
 
 
 # ---------------------------------------------------------------------------
