@@ -70,7 +70,7 @@
   import { todayIST, isCurrentTradingSession } from '$lib/dateFormat.js';
   import { lotsForRow, fmtLots, legLotsValue } from '$lib/data/lotsForRow';
   import { legsDecisionSortSpecs, sumCloseCost, legCloseCost } from '$lib/data/legsDecisionColumns.js';
-  import { legLiveLtp, legChgPct, legDisplayQty, legCost, legPnlDisplay, legPnlPct, legCaptPct } from '$lib/data/derivativesMath.js';
+  import { legLiveLtp, legChgPct, legDisplayQty, legCost, legPnlDisplay, legPnlPct, legCaptPct, draftLegPnl } from '$lib/data/derivativesMath.js';
   import { createColumnSort } from '$lib/data/columnSort.svelte.js';
   import { composeDisplayedCandidates } from '$lib/data/candidateRowComposition.js';
   import { mergedLegPieces } from '$lib/data/lotPairSplit.js';
@@ -2333,6 +2333,10 @@
         s += expiredLegFrozenPnl(c);
       } else if (c._expired) {
         continue;
+      } else if (c.source === 'draft') {
+        // A draft has no broker pnl; value it at the backend's own leg
+        // price so the offset doesn't cancel its P&L at spot.
+        s += draftLegPnl(c, legAnalyticsBySymbol[c.symbol]) ?? 0;
       } else {
         s += Number(c.pnl || 0);
       }

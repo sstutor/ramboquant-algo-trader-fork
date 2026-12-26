@@ -512,6 +512,30 @@ export function legPnlDisplay(c, ltp, cost, displayQty, ltpFromFallback = false,
 }
 
 /**
+ * P&L of a DRAFT leg for the payoff chart's today-curve alignment
+ * (`candidatesActualPnl` in derivatives/+page.svelte). A draft has no
+ * broker `pnl`, so it used to count as 0, and `chartPnlOffset` then
+ * cancelled the draft's real P&L at the current spot. Uses the price the
+ * backend priced the leg with (`strategy.legs[i].ltp`), so the draft's
+ * offset contribution is ~0 and the curve keeps its model value.
+ *
+ * Returns null for a non-draft row (caller keeps its own rule), and 0
+ * when the entry or backend price is missing.
+ *
+ * @param {any} c   candidate row (`source === 'draft'`)
+ * @param {any} lg  the backend leg for the same symbol, or undefined
+ * @returns {number|null}
+ */
+export function draftLegPnl(c, lg) {
+  if (c?.source !== 'draft') return null;
+  const ltp = Number(lg?.ltp);
+  const avg = Number(c?.avg_cost);
+  const qty = Number(c?.qty || 0);
+  if (!(ltp > 0) || !(avg > 0) || !Number.isFinite(qty)) return 0;
+  return (ltp - avg) * qty || 0;
+}
+
+/**
  * Legs TOTAL row — same row-own `c.pnl` sum the cell now agrees with by
  * construction (legPnlDisplay above, non-residual path). Pulled into a
  * named, shared function (2026-09) instead of the previously-inline
